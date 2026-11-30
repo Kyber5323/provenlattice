@@ -63,6 +63,9 @@ provenlattice defect /path/to/repo --type all \
   storage/declaration/kind、三态与 anchor span。
 - 合法反例不报：`free(NULL)`、`free(malloc_ptr)`（declared pair 判定为
   valid）、`delete new_ptr`（不在本查询的 release 词汇内）。
+- C++ 映射：`delete` 不是本查询的 free-family release；contracts 未声明
+  `malloc`→`delete` / `new`→`free` 的 pair，因此这些形状保持 fail-closed，
+  不产生 `invalid_free` 候选（pair 可声明时由 allocator pair 层负责）。
 - 去重：declared pair 不匹配的释放记 `mismatched_free_owned`，由
   `mismatched_free` 单独报告；合法 pair 记 `valid_free`；未声明的 pair
   （如 `new` + `free`）记 `unknown_contract`。三者都不产生 `invalid_free`

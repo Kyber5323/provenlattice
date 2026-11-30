@@ -218,6 +218,16 @@ class GoldenNegativeTests(InvalidFreeBase):
         self.assertEqual(env["candidates"], [])
         self.assertEqual(env["coverage"]["exclusions"], {"unknown_contract": 1})
 
+    def test_malloc_then_delete_is_outside_free_family(self) -> None:
+        # No declared `malloc` -> `delete` pair exists, and `delete` is not a
+        # free-family release for this query; V1 leaves the shape to the
+        # allocator-pair layer instead of guessing a candidate.
+        self.build(
+            "#include <stdlib.h>\n"
+            "void f(void) { char *p = malloc(4); delete p; }\n")
+        env = self.query(defect_type=defect.INVALID_FREE)
+        self.assertEqual(env["candidates"], [])
+
     def test_valid_heap_pair_is_excluded(self) -> None:
         self.build(
             "#include <stdlib.h>\n"

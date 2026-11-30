@@ -44,6 +44,8 @@ def write(root: Path, relative: str, value: str) -> None:
 
 
 class UninitializedUseBase(unittest.TestCase):
+    SOURCE_PATH = "src/a.c"
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "repo"
@@ -53,7 +55,7 @@ class UninitializedUseBase(unittest.TestCase):
         self.temp.cleanup()
 
     def build(self, source: str) -> None:
-        write(self.root, "src/a.c", source)
+        write(self.root, self.SOURCE_PATH, source)
         full_index(self.root, self.database)
         analyze_scope(self.root, "src", ("defect",), database=self.database)
 
@@ -73,6 +75,16 @@ class UninitializedUseBase(unittest.TestCase):
         self.assertEqual(env["status"], "available")
         self.assertEqual(len(env["candidates"]), 1, env["candidates"])
         return env["candidates"][0], env
+
+    def assert_not_initialized(self, source: str, reason: str) -> None:
+        self.build(source)
+        env = self.query(defect_type=defect.UNINITIALIZED_USE)
+        self.assertEqual(len(env["candidates"]), 1, env["candidates"])
+        candidate = env["candidates"][0]
+        self.assertEqual(candidate["metadata"]["state"], "unknown")
+        self.assertEqual(
+            env["coverage"]["uninitialized_uses_initialized"], 0)
+        self.assertIn(reason, candidate["metadata"]["coverage_reasons"])
 
 
 class DefiniteTests(UninitializedUseBase):
@@ -602,6 +614,56 @@ class SizeofFactRegressionTests(UninitializedUseBase):
             env["coverage"]["uninitialized_uses_initialized"], 1)
 
 
+class SkippedInitializerTests(UninitializedUseBase):
+    """An initializer a jump or switch can skip is not a definition."""
+
+    def test_goto_skipped_initializer_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(int n) { if (n) goto L; int x = 1; L: return x; }\n",
+            "goto")
+
+    def test_macro_skipped_initializer_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "#define M goto L\n"
+            "int f(int n) { if (n) { M; } int x = 1; L: return x; }\n",
+            "macro")
+
+    def test_switch_skipped_initializer_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(int n) { switch (n) { case 1: ; int x = 1; "
+            "case 2: return x; } return 0; }\n",
+            "unsupported_conditional")
+
+    def test_switch_case_that_skips_every_write_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(int n) { int x; switch (n) { case 1: x = 1; break; "
+            "case 2: break; default: x = 2; } return x; }\n",
+            "unsupported_conditional")
+
+
+class ExternalControlCppTests(UninitializedUseBase):
+    """Inlined lambda bodies and catch paths are not entry definitions."""
+
+    SOURCE_PATH = "src/a.cpp"
+
+    def test_uncalled_lambda_write_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(void) { int x; auto g = [&]() { x = 1; }; return x; }\n",
+            "unsupported_lambda")
+
+    def test_non_entry_lambda_write_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(int n) { int x; if (n) { } auto g = [&]() { x = 1; }; "
+            "return x; }\n",
+            "unsupported_lambda")
+
+    def test_throw_path_before_write_is_not_initialized(self) -> None:
+        self.assert_not_initialized(
+            "int f(int n) { int x; try { if (n) throw 1; x = 1; } "
+            "catch (int) { } return x; }\n",
+            "unsupported_exception")
+
+
 class BareConditionCoverageTests(UninitializedUseBase):
     def test_bare_if_condition_is_counted_not_silent(self) -> None:
         self.build(
@@ -648,6 +710,19 @@ class KnownFalseNegativeTests(UninitializedUseBase):
         # guessing; the docs and capability matrix record it.
         self.assertEqual(
             self.candidates("int f(void) { int x = x; return x; }\n"), [])
+
+    def test_macro_before_entry_write_is_a_known_fn(self) -> None:
+        # The producer publishes the write as `entry` even though `M` can jump
+        # past it. The query cannot separate this from the safe
+        # `x = 1; M; return x;` without a macro span; P2 known FN, producer
+        # follow-up.
+        self.build(
+            "#define M goto L\n"
+            "int f(int n) { int x; M; x = 1; L: return x; }\n")
+        env = self.query(defect_type=defect.UNINITIALIZED_USE)
+        self.assertEqual(env["candidates"], [])
+        self.assertGreaterEqual(
+            env["coverage"]["uninitialized_uses_initialized"], 1)
 
 
 class SyntheticFailClosedTests(unittest.TestCase):

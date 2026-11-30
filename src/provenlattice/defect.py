@@ -8487,21 +8487,44 @@ def _uninit_unconditional_dominates(
         adjacency, roots, use_anchor, frozenset(anchors))
 
 
-_UNINIT_JUMP_REASONS = frozenset({"goto", "partial_parse", "macro"})
+_UNINIT_JUMP_REASONS = frozenset({
+    "goto",
+    "partial_parse",
+    "macro",
+    "unsupported_conditional",
+    "unsupported_lambda",
+    "unsupported_exception",
+})
+# An entry position promises the carrier runs before any branch. A lambda body
+# is the one published shape where that promise is false: the producer inlines
+# the body and gives the write an `entry` position even though the lambda may
+# never be called.
+_UNINIT_ENTRY_UNTRUSTED_REASONS = frozenset({"unsupported_lambda"})
+
+
+def _uninit_reasons(position: Any) -> set[str]:
+    if not isinstance(position, Mapping):
+        return set()
+    return {
+        str(reason)
+        for reason in (position.get("coverage_reasons") or ())
+        if reason
+    }
 
 
 def _uninit_equality_trusted(position: Any) -> bool:
     """Whether context equality may still be read from an incomplete position.
 
-    `goto`, a partial parse and a macro are the published reasons that can omit
-    an edge into the carrier itself: a jump target is not modelled, a partial
-    parse can lose arbitrary control flow, and a macro can expand to a
-    `goto`/`return`/branch the query never saw. Each makes "same direct
-    predecessor" an unsound proof of coverage, so they fail closed. A loop or
-    switch reason describes a construct whose arms *are* published as contexts;
+    `goto`, a partial parse, a macro, switch/conditional, lambda and exception
+    are the published reasons that can omit an edge into the carrier itself: a
+    jump target is not modelled, a partial parse can lose arbitrary control
+    flow, a macro can expand to a `goto`/`return`/branch the query never saw,
+    switch cases collapse into one branch flag, a lambda body is inlined but
+    may never run, and a catch path is not published. Each makes "same direct
+    predecessor" an unsound proof of coverage, so they fail closed. A loop
+    reason stays trusted: its body and exit are published as contexts, and
     equality on those contexts still proves the write executes on the path the
-    use is on, and demoting every such shape would turn known-safe code into
-    candidates.
+    use is on.
 
     Known FN: a macro *before* an entry write (`M; x = 1; return x;`) still has
     an `entry` position, and the entry contract (`x = 1` before any branch
@@ -8511,16 +8534,39 @@ def _uninit_equality_trusted(position: Any) -> bool:
     """
     if _uninit_position_complete(position):
         return True
-    if not isinstance(position, Mapping):
-        return False
-    reasons = {
-        str(reason)
-        for reason in (position.get("coverage_reasons") or ())
-        if reason
-    }
+    reasons = _uninit_reasons(position)
     if not reasons:
         return False
     return not (reasons & _UNINIT_JUMP_REASONS)
+
+
+def _uninit_entry_trusted(position: Any) -> bool:
+    """Whether an `entry` position really runs at method entry.
+
+    The entry contract is what keeps `x = 1` before a branch covering every
+    later path. The lambda exception is structural: an inlined lambda body is
+    published with `entry` even though control reaches it only if the lambda is
+    called, so a write there cannot be read as an entry definition.
+    """
+    if not isinstance(position, Mapping) or not position.get("entry"):
+        return False
+    return not (_uninit_reasons(position) & _UNINIT_ENTRY_UNTRUSTED_REASONS)
+
+
+def _uninit_declaration_initializer_trusted(position: Any) -> bool:
+    """Whether `initialized=true` may skip the use without further evidence.
+
+    A declaration initializer is a definition at method entry (#81), and a
+    complete non-entry position is a straight-line definition. A non-entry
+    initializer that a goto/macro/switch/lambda/exception can skip is not: C
+    enters the block without executing the initializer, so the read is
+    indeterminate. The caller turns that shape into explicit `unknown`.
+    """
+    if not isinstance(position, Mapping):
+        return False
+    if position.get("entry"):
+        return _uninit_entry_trusted(position)
+    return _uninit_equality_trusted(position)
 
 
 def _uninit_write_reach(
@@ -8554,8 +8600,13 @@ def _uninit_write_reach(
         return "possible"
     write_contexts = tuple(write.get("contexts") or ())
     if _UNINIT_ENTRY in write_contexts:
-        # A write before the first branch reaches every later path.
-        return "covered"
+        # A write before the first branch reaches every later path -- except an
+        # inlined lambda body, which carries an entry position without running
+        # at method entry.
+        return (
+            "covered" if _uninit_entry_trusted(write.get("position"))
+            else "possible"
+        )
     complete = (
         _uninit_position_complete(write.get("position"))
         and _uninit_position_complete(use_position)
@@ -9341,7 +9392,8 @@ def uninitialized_use(
         if subject is not None and name != subject:
             continue
         initialized = fact.get("initialized")
-        if initialized is True:
+        if initialized is True and _uninit_declaration_initializer_trusted(
+                declaration.get("position")):
             counts["uses_initialized"] += 1
             continue
 

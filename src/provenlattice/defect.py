@@ -138,10 +138,16 @@ STATE_MACHINE = "state_machine"
 # `docs/c-local-declaration-access-v1.md`.
 UNINITIALIZED_USE = "uninitialized_use"
 UNINITIALIZED_USE_KEY = "uninit"
+# M11-C (parent #140): a release of a declared non-heap object (stack/global/
+# static) or a provable interior pointer. It is a named key, not a matrix
+# number, for the same reason `mismatch`/`uninit` are names.
+INVALID_FREE = "invalid_free"
+INVALID_FREE_KEY = "invalid_free"
 QUERY_NAMES = (
     RESOURCE_LIFETIME, LOCK_ORDER, RACE_CONDITION,
     NULL_FLOW, USE_AFTER_FREE, DOUBLE_FREE, TAINT_PATH, ERROR_HANDLING,
     MISMATCHED_FREE, INTEGER_OVERFLOW, OUT_OF_BOUNDS_WRITE, UNINITIALIZED_USE,
+    INVALID_FREE,
 )
 
 # The matrix keys the stage 6 queries answer. `taint_path` has no matrix family:
@@ -195,6 +201,7 @@ DOUBLE_FREE_CONFIDENCE = {RESOLVED: 0.5, AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
 # other. It reads the contract table for the verdict itself, which is why the
 # band mirrors the other DFG queries rather than sitting with `resource_lifetime`.
 MISMATCHED_FREE_CONFIDENCE = {RESOLVED: 0.5, AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
+INVALID_FREE_CONFIDENCE = {RESOLVED: 0.5, AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
 TAINT_CONFIDENCE = {RESOLVED: 0.3, AMBIGUOUS: 0.2}
 # Two states, not three, and the absence of `unresolved` is a fact about the
 # query rather than an omission: its source population is *defined* as the calls
@@ -518,6 +525,7 @@ _MISSING_OOB_RELEASE_SCOPE = (
     "rather than being resolved or silently dropped"
 )
 _LOCAL_ACCESS_KEY = "local_access_v1"
+_LOCAL_DECLARATION_KEY = "local_declaration_v1"
 _CONTROL_POSITION_KEY = "control_position_v1"
 
 # Matrix grades, used only for *selection* (see Candidate.rank_key). The grade
@@ -703,6 +711,7 @@ def run(
         OUT_OF_BOUNDS_WRITE: out_of_bounds_write,
         STATE_MACHINE: state_machine,
         UNINITIALIZED_USE: uninitialized_use,
+        INVALID_FREE: invalid_free,
     }
     try:
         function = functions[query]
@@ -6793,6 +6802,340 @@ def mismatched_free(
     }
     return DefectQueryResult(
         query=MISMATCHED_FREE, candidates=tuple(candidates[:max_candidates]),
+        coverage=coverage, truncated=truncated,
+    )
+
+
+# Free-family releases. `delete` is deliberately absent: the allocator-pair
+# rules own C++ delete, and a non-heap `delete &x` is outside V1's evidence.
+_FREE_NAMES = frozenset({"free", "cfree", "g_free"})
+
+
+def _invalid_free_candidate(
+    release_id: str,
+    release: Mapping[str, Any],
+    points: Points,
+    names: Mapping[str, str] | None,
+    *,
+    reason: str,
+    identity_key: str,
+    status: str,
+    declaration_id: str | None = None,
+    declaration_fact: Mapping[str, Any] | None = None,
+    extent: Mapping[str, Any] | None = None,
+) -> Candidate:
+    steps = [release_id, *([declaration_id] if declaration_id else [])]
+    facts: list[dict[str, Any]] = [_point_fact(release_id, release, names)]
+    if declaration_id and _citable(declaration_id, points):
+        facts.append(_point_fact(declaration_id, points[declaration_id], names))
+    if extent is not None:
+        facts.append({"kind": "buffer_extent", **dict(extent)})
+    owner = str(release.get("owner_symbol_id", ""))
+    subject_name = str(release.get("subject", ""))
+    storage = str(release.get("subject_storage", ""))
+    method = _method_name(release, names)
+    uncertain = []
+    if status != RESOLVED:
+        uncertain.append(_uncertain(
+            "IDENTITY_AMBIGUOUS", decisive=True,
+            detail=(
+                "the release subject's declaration is not a unique resolved "
+                "object, so the non-heap source is a candidate-level claim"
+            ),
+            point=release_id, source=_span(release),
+        ))
+    return Candidate(
+        defect_key=INVALID_FREE_KEY,
+        query=INVALID_FREE,
+        subject={
+            "kind": "release",
+            "name": _identity_display(release),
+            "identity": identity_key,
+            "storage": storage,
+            "type": str(release.get("subject_type", "")),
+            "member": str(release.get("subject_member", "")),
+            "method": method,
+            "owner_symbol_id": owner,
+        },
+        anchor=release_id,
+        discriminator=f"{identity_key or 'anonymous'}|{owner}|{release_id}|{reason}",
+        resolution_status=status,
+        confidence=INVALID_FREE_CONFIDENCE[status],
+        facts=tuple(facts),
+        uncertain_facts=tuple(uncertain),
+        paths=(),
+        source_evidence=_source_evidence(steps, points),
+        missing_evidence=(),
+        metadata={
+            "reason": reason,
+            "release": {
+                "point": release_id,
+                "source": _span(release),
+                "subject": subject_name,
+                "matched_name": str(release.get("matched_name", "")),
+            },
+            "object": {
+                "storage": storage,
+                "declaration": (declaration_fact or {}).get("declaration", ""),
+                "kind": (declaration_fact or {}).get("kind", ""),
+                "extent_source": (extent or {}).get("source", ""),
+            },
+            "anchor_span": {
+                "relative_path": release.get("relative_path", ""),
+                "start_line": release.get("start_line", 0),
+                "end_line": release.get("end_line", 0),
+            },
+            "methods": [item for item in [method] if item],
+        },
+    )
+
+
+def invalid_free(
+    events: Iterable[Any],
+    edges: Iterable[Any],
+    *,
+    subject: str | None = None,
+    max_candidates: int = 20,
+    names: Mapping[str, str] | None = None,
+    identity: bool = True,
+    defect_keys: Collection[str] | None = None,
+    contracts: ContractTable | None = None,
+    points: Points | None = None,
+    adjacency: Adjacency | None = None,
+) -> DefectQueryResult:
+    """M11-C: `free` of a declared non-heap object.
+
+    Evidence-first V1. A release of a stack/global/static **object** is proven
+    from the published local declaration fact (`local_declaration_v1.kind` is
+    `scalar`/`array`) or, for a global array, from the same-spanned argument's
+    `buffer_extent_v1.source == "declared_array"`. A pointer declaration is not
+    a non-heap object by itself: `char *p = malloc(4); free(p)` is a valid free
+    and stays with `mismatched_free` for the allocator-pair verdict.
+
+    The interior-pointer shape has no published offset fact yet, and
+    `free(&p)` on a pointer variable is indistinguishable from `free(p)` in
+    the RELEASE facts, so both are explicit `missing_inputs` rather than
+    guessed candidates -- see `MISSING_INPUT_FREE_ARGUMENT_OFFSET` and
+    `MISSING_INPUT_FREE_ARGUMENT_SHAPE` in the coverage block.
+    """
+    events = list(events)
+    edges = list(edges)
+    # `materialize_points` flattens only the stage-3/4 keys; the access-layer
+    # annotation facts (`local_declaration_v1`, `local_access_v1`,
+    # `buffer_extent_v1`) stay on the raw event. Read them through the same
+    # dual-channel accessor the uninitialized query uses, so a caller that
+    # hands either `query_analysis` events (annotations channel) or the defect
+    # service's events (metadata channel) gets the same facts.
+    annotations_by_id: dict[str, Mapping[str, Any]] = {}
+    for event in events:
+        event_id = str(_uninit_field(event, "event_id", "") or "")
+        if event_id:
+            annotations_by_id[event_id] = _uninit_annotations(event)
+    points, adjacency = _published_graph(events, edges, points, adjacency)
+    by_owner = _by_owner(points)
+    population: Counter = Counter()
+    exclusions: Counter = Counter()
+    states: Counter = Counter()
+    missing_inputs: set[str] = set()
+    candidates: list[Candidate] = []
+    wanted = _wanted(INVALID_FREE_KEY, defect_keys)
+
+    declarations: dict[
+        tuple[str, str], list[tuple[str, Mapping[str, Any]]]
+    ] = defaultdict(list)
+    for point_id, point in points.items():
+        fact = _uninit_fact(
+            annotations_by_id.get(point_id, {}), _LOCAL_DECLARATION_KEY)
+        if not fact:
+            continue
+        decl = str(fact.get("decl") or "")
+        owner = str(point.get("owner_symbol_id") or "")
+        if decl:
+            declarations[(owner, decl)].append((point_id, fact))
+
+    for owner in sorted(by_owner):
+        releases = [
+            point_id for point_id in by_owner[owner]
+            if points[point_id]["event_type"] == "RELEASE"
+        ]
+        allocs = [
+            point_id for point_id in by_owner[owner]
+            if points[point_id]["event_type"] == "ALLOC"
+            and points[point_id].get("subject")
+        ]
+        for release_id in releases:
+            release = points[release_id]
+            release_name = str(release.get("matched_name", "")).rpartition(".")[2]
+            if release_name not in _FREE_NAMES:
+                continue
+            population["releases"] += 1
+            subject_name = str(release.get("subject") or "")
+            decl = str(release.get("subject_decl") or "")
+            exact = str(release.get("subject_exact", "true")).lower() != "false"
+            span_start = int(release.get("start_byte") or 0)
+            span_end = int(release.get("end_byte") or 0)
+            arguments = [
+                (point_id, points[point_id]) for point_id in by_owner[owner]
+                if point_id != release_id
+                and span_start <= int(points[point_id].get("start_byte") or 0)
+                and int(points[point_id].get("end_byte") or 0) <= span_end
+            ]
+            if not subject_name:
+                # `free(p + 1)` (the release subject is not published) and
+                # `free(NULL)` land here. A local access fact inside the call
+                # proves an object argument but not its offset shape; that is
+                # an explicit missing input, never a silent pass.
+                if any(
+                    _uninit_fact(annotations_by_id.get(arg_id, {}), _LOCAL_ACCESS_KEY)
+                    for arg_id, _arg in arguments
+                ):
+                    exclusions["missing_free_argument_offset"] += 1
+                    missing_inputs.add("MISSING_INPUT_FREE_ARGUMENT_OFFSET")
+                else:
+                    exclusions["missing_subject"] += 1
+                continue
+            if subject is not None and _identity_display(release) != subject:
+                continue
+            facts_for = declarations.get((owner, decl), ())
+            kinds = {str(fact.get("kind") or "") for _point_id, fact in facts_for}
+            scoped = {str(fact.get("declaration") or "") for _point_id, fact in facts_for}
+            if kinds & {"scalar", "array"}:
+                # A scalar or array declaration is the freed *object*, not a
+                # value that can legitimately hold a heap address.
+                object_kind = "array" if "array" in kinds else "scalar"
+                status = RESOLVED if exact and len(scoped) <= 1 else AMBIGUOUS
+                states[status] += 1
+                population["non-heap-object"] += 1
+                # Cite the declaration syntactically nearest the release (the
+                # one at or before it when there is one), so shadowed
+                # same-spelled locals do not both point at the first
+                # declaration. The AMBIGUOUS status still says the join was
+                # not unique.
+                ordered = sorted(
+                    facts_for,
+                    key=lambda item: (
+                        int(points.get(item[0], {}).get("start_byte") or 0)
+                        > span_start,
+                        abs(span_start - int(
+                            points.get(item[0], {}).get("start_byte") or 0)),
+                        item[0],
+                    ),
+                )
+                declaration_id, declaration_fact = (
+                    ordered[0] if ordered else (None, None))
+                if wanted:
+                    candidates.append(_invalid_free_candidate(
+                        release_id, release, points, names,
+                        reason=f"non_heap_{object_kind}",
+                        identity_key=decl or _identity(release, identity=identity),
+                        status=status,
+                        declaration_id=declaration_id,
+                        declaration_fact=declaration_fact,
+                    ))
+                continue
+            # A global array has no local declaration fact; the argument's
+            # same-spanned access carries the declared extent instead.
+            array_extent = None
+            array_arg_id = None
+            for arg_id, _argument in arguments:
+                extent = _uninit_fact(
+                    annotations_by_id.get(arg_id, {}), BUFFER_EXTENT_KEY)
+                if not extent or extent.get("source") != "declared_array":
+                    continue
+                if str((extent.get("object") or {}).get("decl", "")) != decl:
+                    continue
+                array_extent = extent
+                array_arg_id = arg_id
+                break
+            if array_extent is not None:
+                status = RESOLVED if exact else AMBIGUOUS
+                states[status] += 1
+                population["non-heap-array"] += 1
+                if wanted:
+                    candidates.append(_invalid_free_candidate(
+                        release_id, release, points, names,
+                        reason="non_heap_array",
+                        identity_key=decl or _identity(release, identity=identity),
+                        status=status,
+                        declaration_id=array_arg_id,
+                        extent=array_extent,
+                    ))
+                continue
+            alloc = next(
+                (
+                    points[alloc_id] for alloc_id in allocs
+                    if str(points[alloc_id].get("subject_decl") or "") == decl
+                    or _identity(points[alloc_id], identity=identity)
+                    == _identity(release, identity=identity)
+                ),
+                None,
+            )
+            if alloc is not None:
+                # A declared allocator pair owns the release: a valid pair is a
+                # legal heap free, a mismatch is `mismatched_free`'s finding,
+                # and an unknown pair fails closed -- but only when the
+                # argument is the bare pointer itself. `free(&p)` publishes
+                # exactly the same RELEASE facts as `free(p)` (``arguments``
+                # drops the `&`); the only published difference is the READ
+                # access point the bare spelling stamps inside the call. Its
+                # absence cannot distinguish `&p` from an unmodelled
+                # expression, so the shape stays an explicit missing input
+                # instead of being reported as a valid free.
+                bare_argument = any(
+                    point.get("event_type") == "READ"
+                    and str((_uninit_fact(
+                        annotations_by_id.get(arg_id, {}), _LOCAL_ACCESS_KEY
+                    ) or {}).get("declaration") or "") in scoped
+                    for arg_id, point in arguments
+                )
+                if not bare_argument:
+                    exclusions["unknown_argument_shape"] += 1
+                    missing_inputs.add("MISSING_INPUT_FREE_ARGUMENT_SHAPE")
+                    continue
+                verdict = (
+                    _mismatch_verdict(
+                        contracts,
+                        str(alloc.get("matched_name", "")),
+                        str(release.get("matched_name", "")),
+                    )
+                    if contracts is not None else "unknown"
+                )
+                if verdict == "mismatch":
+                    exclusions["mismatched_free_owned"] += 1
+                elif verdict == "valid":
+                    exclusions["valid_free"] += 1
+                else:
+                    exclusions["unknown_contract"] += 1
+                continue
+            if facts_for and not (kinds - {"", "unsupported"}):
+                # The declaration fact exists but V1 marks the shape
+                # unsupported (local arrays and references today): the storage
+                # is known, the object kind is not published. Name the
+                # fact-layer gap instead of folding it into `unknown_source`.
+                exclusions["unsupported_declaration"] += 1
+                missing_inputs.add("MISSING_INPUT_LOCAL_DECLARATION_KIND")
+                continue
+            if "pointer" in kinds:
+                exclusions["unknown_pointer_source"] += 1
+            else:
+                exclusions["unknown_source"] += 1
+
+    candidates.sort(key=Candidate.rank_key)
+    truncated = len(candidates) > max_candidates
+    coverage = {
+        "population": dict(sorted(population.items())),
+        "states": dict(sorted(states.items())),
+        "candidates": len(candidates),
+        "candidates_by_key": _count_by_key(candidates),
+        "exclusions": dict(sorted(exclusions.items())),
+        "missing_inputs": sorted(missing_inputs),
+        "max_candidates": max_candidates,
+        "semantic_points": len(points),
+        "semantic_edges": sum(len(item) for item in adjacency.values()),
+        "points_by_type": _points_by_type(points),
+    }
+    return DefectQueryResult(
+        query=INVALID_FREE, candidates=tuple(candidates[:max_candidates]),
         coverage=coverage, truncated=truncated,
     )
 

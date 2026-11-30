@@ -52,6 +52,7 @@ provenlattice defect /path/to/repo --type all \
 | mismatched_free | mismatch | 分配器与释放函数不配对（CWE-590/762/763） |
 | invalid_free | invalid_free | free 作用于非堆对象：栈/函数静态对象、全局数组（M11-C，CWE-590） |
 | out_of_bounds_write | oob_write | 写方向越界：常量下标/偏移、堆分配、`memcpy/memmove/memset` 长度（M5/M6/M8） |
+| out_of_bounds_read | oob_read | 读方向越界：常量下标/偏移、堆分配读（M7） |
 | uninitialized_use | uninit | 方法内局部对象/局部指针在定义前读取（M9，CWE-457） |
 | integer_overflow | 2.1 | 分配大小表达式中的运行时乘/移位（M10，CWE-190/191），candidate-grade |
 
@@ -239,6 +240,7 @@ provenlattice defect /path/to/repo --type all \
 | 边界 | taint_path | 仅 4 source/3 sink,无 sanitizer/跨函数 |
 | 边界 | invalid_free | V1 只报告可证明的非堆对象释放：栈/函数静态 scalar 声明、全局数组的 `declared_array` extent；`free(p+1)`、`free(&pointer_var)`、局部数组/聚合类型、参数指针、未声明 allocator pair 均显式 fail-closed 并进入 coverage/missing_inputs；与 `mismatched_free` 按语义去重（`mismatched_free_owned` / `valid_free` / `unknown_contract`）；`delete` 形状不在本查询内 |
 | 边界 | out_of_bounds_write | V1 仅报告可证明常量：动态下标/动态大小/未知 extent/VLA/灵活数组进入 coverage;负常量下标由 #104 事实支持并报告;非 char 元素与堆分配的单位比较记 `unit_mismatch`;堆候选按“later 同身份定义不阻断的可达路径”判定,普通重绑定记 `reassigned`,互斥 release 不排除;`max_hops/max_paths` 耗尽降级 ambiguous;无 scoped 身份的 release 在 shadow 场景下以显式 ambiguous+limitation 表达 |
+| 边界 | out_of_bounds_read | V1 仅报告可证明常量 READ：写/RMW 归 B2,memory API/动态下标/动态大小/未知 extent/VLA/多维/`sizeof`/`&`/指针值比较不判定;char/signed char/unsigned char 堆访问按字节比较,非 char 记 `unit_mismatch`;堆候选复用 B2 的 later-definition/release/预算规则;中间 release 记 `intervening_release` 并交 UAF;`max_hops/max_paths` 耗尽降级 ambiguous |
 
 ## 7. 故障排查
 

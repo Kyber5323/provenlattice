@@ -77,6 +77,7 @@ CATEGORY_QUERIES: dict[str, tuple[tuple[str, dict[str, object]], ...]] = {
         (defect.MISMATCHED_FREE, {}),
         (defect.INVALID_FREE, {}),
         (defect.OUT_OF_BOUNDS_WRITE, {}),
+        (defect.OUT_OF_BOUNDS_READ, {}),
         (defect.UNINITIALIZED_USE, {}),
         # M10-C: the integer-overflow query's whole population is allocation-size
         # arithmetic (an ARITH point inside a malloc/calloc/realloc size), so each

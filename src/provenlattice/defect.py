@@ -118,6 +118,10 @@ INTEGER_OVERFLOW = "integer_overflow"
 # B2 (M5/M6/M8): the write-direction bounds query over the frozen
 # `buffer_extent_v1` / `memory_access_v1` facts published by #82/#94.
 OUT_OF_BOUNDS_WRITE = "out_of_bounds_write"
+# B3 (M7): the read-direction bounds query over the same frozen facts. It
+# shares B2's extent/index/identity/unknown core and reports only pure
+# reads; WRITE and READ_MODIFY_WRITE stay with B2.
+OUT_OF_BOUNDS_READ = "out_of_bounds_read"
 # No matrix key: `defect-evidence-matrix-v1.md` has no state-machine row, and
 # inventing a number would make the table unverifiable. Addressed by its query
 # name, exactly as `taint_path` is.
@@ -146,8 +150,8 @@ INVALID_FREE_KEY = "invalid_free"
 QUERY_NAMES = (
     RESOURCE_LIFETIME, LOCK_ORDER, RACE_CONDITION,
     NULL_FLOW, USE_AFTER_FREE, DOUBLE_FREE, TAINT_PATH, ERROR_HANDLING,
-    MISMATCHED_FREE, INTEGER_OVERFLOW, OUT_OF_BOUNDS_WRITE, UNINITIALIZED_USE,
-    INVALID_FREE,
+    MISMATCHED_FREE, INTEGER_OVERFLOW, OUT_OF_BOUNDS_WRITE, OUT_OF_BOUNDS_READ,
+    UNINITIALIZED_USE, INVALID_FREE,
 )
 
 # The matrix keys the stage 6 queries answer. `taint_path` has no matrix family:
@@ -166,6 +170,7 @@ INTEGER_OVERFLOW_KEY = "2.1"
 # M5/M6/M8 are capability rows, not keys this repository can cite. The key is a
 # name, so no reader mistakes it for a matrix lookup.
 OOB_WRITE_KEY = "oob_write"
+OOB_READ_KEY = "oob_read"
 USE_AFTER_FREE_KEY = "4.3"
 TAINT_KEY = "taint"
 ERROR_HANDLING_KEY = "9.1"
@@ -227,6 +232,7 @@ INTEGER_OVERFLOW_CONFIDENCE = {AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
 # on an allocation join and control reachability, and stays `ambiguous` when
 # that reachability is unknown rather than being dropped.
 OOB_WRITE_CONFIDENCE = {RESOLVED: 0.5, AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
+OOB_READ_CONFIDENCE = {RESOLVED: 0.5, AMBIGUOUS: 0.3, UNRESOLVED: 0.1}
 # A compared-but-never-assigned state is one graph fact with several innocent
 # explanations (memcpy, initializer in another TU, a macro), so it sits at the
 # lowest band that survives the default gate: worth showing, never asserted.
@@ -709,6 +715,7 @@ def run(
         MISMATCHED_FREE: mismatched_free,
         INTEGER_OVERFLOW: integer_overflow,
         OUT_OF_BOUNDS_WRITE: out_of_bounds_write,
+        OUT_OF_BOUNDS_READ: out_of_bounds_read,
         STATE_MACHINE: state_machine,
         UNINITIALIZED_USE: uninitialized_use,
         INVALID_FREE: invalid_free,
@@ -5448,10 +5455,17 @@ def _fixup_reason(definitions: Sequence[Mapping[str, Any]], start: int, end: int
     return "control_disjoint"
 
 
-def out_of_bounds_write(
+def _bounds_query(
     events: Iterable[Any],
     edges: Iterable[Any],
     *,
+    direction: str,
+    query: str,
+    defect_key: str,
+    facets_declared: tuple[str, ...],
+    facets_heap: tuple[str, ...],
+    confidence: Mapping[str, float],
+    include_memory_api: bool,
     subject: str | None = None,
     identity: bool = True,
     max_hops: int = 64,
@@ -5462,32 +5476,17 @@ def out_of_bounds_write(
     adjacency: Adjacency | None = None,
     defect_keys: Collection[str] | None = None,
 ) -> DefectQueryResult:
-    """B2: provable write-direction out-of-bounds candidates (M5/M6/M8).
+    """Shared bounds core for the B2 write and B3 read queries.
 
-    A pure reader of the frozen `buffer_extent_v1` / `memory_access_v1` facts:
-    no source re-parse, no second extent model, no guessed sizes.
-
-    * declared array: constant element index vs constant element extent;
-    * allocation: every preceding same-object ALLOC is a reaching definition
-      only when a CONTROL_REACHES path survives the later same-object
-      definitions. Rebindings (`p = q`, `p = malloc(n)`, `p = q + 1`) are
-      blockaded as a set, so two arms that each rebind kill the old allocation
-      while one conditional rebinding leaves the other arm free; BRANCH and
-      CHECK predecessors block only their own arm; a missing control-position
-      fact is unknown, not a definite kill;
-    * memory API: constant byte length vs the destination's constant byte
-      extent, declared array or heap;
-    * an unscoped release under a shadowed name is definite only for the
-      inferred scope; the other scopes get a potential release and the
-      candidate stays ambiguous with a RELEASE_SCOPE fact;
-    * `max_hops` / `max_paths` bound every walk; exhausting a budget downgrades
-      the candidate to ambiguous rather than returning a resolved path;
-    * negative constant indices are published by #104 and reported when both
-      index and extent are constant.
+    The direction selects which access operation is judged; the extent,
+    identity, scope, rebinding, release, unit and budget rules are B2's frozen
+    core and are reused unchanged. `query`, `defect_key`, the facet labels and
+    the confidence band are supplied by the public wrapper so the two queries
+    keep distinct public identities while sharing one judgement.
     """
     events = list(events)
     points, adjacency = _published_graph(events, edges, points, adjacency)
-    wanted = _wanted(OOB_WRITE_KEY, defect_keys)
+    wanted = _wanted(defect_key, defect_keys)
 
     population = {
         "memory_access_points": 0,
@@ -5616,6 +5615,11 @@ def out_of_bounds_write(
 
         if kind == "memory_length":
             population["memory_length_calls"] += 1
+            if not include_memory_api:
+                # A memory API's length describes a write destination; its
+                # source extent is not published, so B3 does not judge it.
+                exclusions["write_direction"] += 1
+                continue
             if not wanted:
                 continue
             length = access.get("constant")
@@ -5636,7 +5640,8 @@ def out_of_bounds_write(
                     continue
                 candidates.append(_oob_candidate(
                     event=event, info=info, access=access, extent=extent,
-                    facets=("M8", "M5"), index=int(length),
+                    defect_key=defect_key, query=query, confidence=confidence,
+                    facets=facets_declared, index=int(length),
                     extent_value=int(byte_extent["constant"]), unit="bytes",
                     alloc=None, path=None, names=names,
                     reachable=REACHABLE,
@@ -5659,7 +5664,8 @@ def out_of_bounds_write(
             candidates.append(_oob_candidate(
                 event=event, info=info,
                 access=access, extent=extent or {},
-                facets=("M8", "M6"), index=int(length),
+                defect_key=defect_key, query=query, confidence=confidence,
+                facets=facets_heap, index=int(length),
                 extent_value=alloc_bytes, unit="bytes", alloc=alloc,
                 alloc_extent=_annotation_fact(alloc, BUFFER_EXTENT_KEY) or {},
                 path=path, names=names,
@@ -5668,11 +5674,18 @@ def out_of_bounds_write(
             ))
             continue
 
-        if operation not in {"WRITE", "READ_MODIFY_WRITE"}:
+        if direction == "write":
+            if operation not in {"WRITE", "READ_MODIFY_WRITE"}:
+                population["read_accesses"] += 1
+                exclusions["read_direction"] += 1
+                continue
+            population["write_accesses"] += 1
+        else:
+            if operation != "READ":
+                population["write_accesses"] += 1
+                exclusions["write_direction"] += 1
+                continue
             population["read_accesses"] += 1
-            exclusions["read_direction"] += 1
-            continue
-        population["write_accesses"] += 1
         if not wanted:
             continue
         if kind not in {"subscript", "pointer_offset"}:
@@ -5703,7 +5716,8 @@ def out_of_bounds_write(
                 continue
             candidates.append(_oob_candidate(
                 event=event, info=info, access=access, extent=extent,
-                facets=("M8", "M5"), index=index, extent_value=extent_value,
+                defect_key=defect_key, query=query, confidence=confidence,
+                facets=facets_declared, index=index, extent_value=extent_value,
                 unit="elements", alloc=None, path=None, names=names,
                 reachable=REACHABLE,
             ))
@@ -5729,7 +5743,12 @@ def out_of_bounds_write(
             max_hops=max_hops, max_paths=max_paths,
         )
         if resolved is None:
-            exclusions[_fixup_reason(relevant, 0, access_byte)] += 1
+            reason = (
+                _read_fixup_reason(relevant, 0, access_byte)
+                if direction == "read"
+                else _fixup_reason(relevant, 0, access_byte)
+            )
+            exclusions[reason] += 1
             continue
         alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
         if 0 <= index < alloc_bytes:
@@ -5737,7 +5756,8 @@ def out_of_bounds_write(
             continue
         candidates.append(_oob_candidate(
             event=event, info=info, access=access, extent=extent or {},
-            facets=("M8", "M6"), index=index, extent_value=alloc_bytes,
+            defect_key=defect_key, query=query, confidence=confidence,
+            facets=facets_heap, index=index, extent_value=alloc_bytes,
             unit="bytes", alloc=alloc,
             alloc_extent=_annotation_fact(alloc, BUFFER_EXTENT_KEY) or {},
             path=path, names=names, reachable=reach,
@@ -5763,8 +5783,152 @@ def out_of_bounds_write(
         "points_by_type": _points_by_type(points),
     }
     return DefectQueryResult(
-        query=OUT_OF_BOUNDS_WRITE, candidates=tuple(candidates[:max_candidates]),
+        query=query, candidates=tuple(candidates[:max_candidates]),
         coverage=coverage, truncated=truncated,
+    )
+
+
+def _read_fixup_reason(
+    definitions: Sequence[Mapping[str, Any]], start: int, end: int,
+) -> str:
+    """Why a read access cannot be joined to a constant allocation.
+
+    A dynamic allocation size is an unknown extent, not a rebinding; B2 keeps
+    its historical `reassigned` label, B3 reports the more specific reason its
+    read contract promises.
+    """
+    relevant = [
+        item for item in definitions
+        if start < int(item["start"]) <= end
+    ]
+    if any(item["kind"] == "release" for item in relevant):
+        return "intervening_release"
+    allocs = [item for item in relevant if item["kind"] == "alloc"]
+    alloc_starts = [int(item["start"]) for item in allocs]
+    writes = [
+        item for item in relevant
+        if item["kind"] == "write"
+        and any(int(item["start"]) > start for start in alloc_starts)
+    ]
+    known = any(
+        (item.get("extent") or {}).get("status") == "constant"
+        and (item.get("extent") or {}).get("unit") == "bytes"
+        and (item.get("extent") or {}).get("constant") is not None
+        for item in allocs
+    )
+    if allocs and not known:
+        return "unknown_extent"
+    if writes:
+        return "reassigned"
+    if allocs:
+        return "control_disjoint"
+    return _fixup_reason(definitions, start, end)
+
+
+def out_of_bounds_write(
+    events: Iterable[Any],
+    edges: Iterable[Any],
+    *,
+    subject: str | None = None,
+    identity: bool = True,
+    max_hops: int = 64,
+    max_paths: int = 8,
+    max_candidates: int = 20,
+    names: Mapping[str, str] | None = None,
+    points: Points | None = None,
+    adjacency: Adjacency | None = None,
+    defect_keys: Collection[str] | None = None,
+) -> DefectQueryResult:
+    """B2: provable write-direction out-of-bounds candidates (M5/M6/M8).
+
+    A pure reader of the frozen `buffer_extent_v1` / `memory_access_v1` facts:
+    no source re-parse, no second extent model, no guessed sizes.
+
+    * declared array: constant element index vs constant element extent;
+    * allocation: every preceding same-object ALLOC is a reaching definition
+      only when a CONTROL_REACHES path survives the later same-object
+      definitions. Rebindings (`p = q`, `p = malloc(n)`, `p = q + 1`) are
+      blockaded as a set, so two arms that each rebind kill the old allocation
+      while one conditional rebinding leaves the other arm free; BRANCH and
+      CHECK predecessors block only their own arm; a missing control-position
+      fact is unknown, not a definite kill;
+    * memory API: constant byte length vs the destination's constant byte
+      extent, declared array or heap;
+    * an unscoped release under a shadowed name is definite only for the
+      inferred scope; the other scopes get a potential release and the
+      candidate stays ambiguous with a RELEASE_SCOPE fact;
+    * `max_hops` / `max_paths` bound every walk; exhausting a budget downgrades
+      the candidate to ambiguous rather than returning a resolved path;
+    * negative constant indices are published by #104 and reported when both
+      index and extent are constant.
+    """
+    return _bounds_query(
+        events, edges,
+        direction="write",
+        query=OUT_OF_BOUNDS_WRITE,
+        defect_key=OOB_WRITE_KEY,
+        facets_declared=("M8", "M5"),
+        facets_heap=("M8", "M6"),
+        confidence=OOB_WRITE_CONFIDENCE,
+        include_memory_api=True,
+        subject=subject, identity=identity, max_hops=max_hops,
+        max_paths=max_paths, max_candidates=max_candidates, names=names,
+        points=points, adjacency=adjacency, defect_keys=defect_keys,
+    )
+
+
+def out_of_bounds_read(
+    events: Iterable[Any],
+    edges: Iterable[Any],
+    *,
+    subject: str | None = None,
+    identity: bool = True,
+    max_hops: int = 64,
+    max_paths: int = 8,
+    max_candidates: int = 20,
+    names: Mapping[str, str] | None = None,
+    points: Points | None = None,
+    adjacency: Adjacency | None = None,
+    defect_keys: Collection[str] | None = None,
+) -> DefectQueryResult:
+    """B3: provable read-direction out-of-bounds candidates (M7).
+
+    A pure reader of the same frozen `buffer_extent_v1` / `memory_access_v1`
+    facts B2 consumes; it adds the READ direction without a second extent
+    model:
+
+    * declared array: a constant subscript/offset read outside
+      `[0, element_extent)` is a candidate (`buf[4]`, `a[-1]`);
+    * heap: a constant subscript/offset read of a `char`/`signed char`/
+      `unsigned char` allocation is joined to each preceding same-object ALLOC
+      through B2's control-reachability and rebinding rules, then compared in
+      bytes; non-character pointees stay `unit_mismatch` because the graph has
+      no ABI element size;
+    * only pure READ is judged. WRITE and READ_MODIFY_WRITE stay with B2, and
+      memory APIs (whose source extent is not published) are not judged;
+    * `sizeof(a[i])`/`decltype(a[i])`/`noexcept(a[i])` publish no access fact,
+      `&a[i]` keeps only its structural DEREFERENCE point, and pointer-value
+      comparisons are not buffer reads: all four are naturally outside this
+      query's population;
+    * an intervening same-object RELEASE is not a bounds verdict; the access
+      is left to the UAF query and recorded as `intervening_release`;
+    * `max_hops` / `max_paths` bound every walk; exhausting a budget downgrades
+      the candidate to ambiguous rather than returning a resolved path;
+    * the candidate carries `facets=["M7"]`, `query="out_of_bounds_read"` and
+      `defect_key="oob_read"`, and is a candidate, never a verified claim.
+    """
+    return _bounds_query(
+        events, edges,
+        direction="read",
+        query=OUT_OF_BOUNDS_READ,
+        defect_key=OOB_READ_KEY,
+        facets_declared=("M7",),
+        facets_heap=("M7",),
+        confidence=OOB_READ_CONFIDENCE,
+        include_memory_api=False,
+        subject=subject, identity=identity, max_hops=max_hops,
+        max_paths=max_paths, max_candidates=max_candidates, names=names,
+        points=points, adjacency=adjacency, defect_keys=defect_keys,
     )
 
 
@@ -5945,7 +6109,7 @@ def _oob_candidate(
     info: Mapping[str, Any],
     access: Mapping[str, Any],
     extent: Mapping[str, Any],
-    facets: tuple[str, str],
+    facets: tuple[str, ...],
     index: int,
     extent_value: int,
     unit: str,
@@ -5957,6 +6121,9 @@ def _oob_candidate(
     extra_allocations: tuple[str, ...] = (),
     budget_truncated: bool = False,
     release_uncertain: bool = False,
+    defect_key: str = OOB_WRITE_KEY,
+    query: str = OUT_OF_BOUNDS_WRITE,
+    confidence: Mapping[str, float] = OOB_WRITE_CONFIDENCE,
 ) -> Candidate:
     event_id = str(event.get("event_id", ""))
     obj = access.get("object") or extent.get("object") or {}
@@ -5999,8 +6166,8 @@ def _oob_candidate(
         })
     paths: tuple[dict[str, Any], ...] = (dict(path),) if path else ()
     return Candidate(
-        defect_key=OOB_WRITE_KEY,
-        query=OUT_OF_BOUNDS_WRITE,
+        defect_key=defect_key,
+        query=query,
         subject={
             "kind": "buffer_object",
             "name": name,
@@ -6017,7 +6184,7 @@ def _oob_candidate(
             f"{decl}|{member}|{index}|{extent_value}|{unit}"
         ),
         resolution_status=status,
-        confidence=OOB_WRITE_CONFIDENCE[status],
+        confidence=confidence[status],
         facts=tuple(facts),
         uncertain_facts=(() if status == RESOLVED else (
             _uncertain(

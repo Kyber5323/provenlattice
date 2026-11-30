@@ -40,7 +40,8 @@ class ExpandCategoriesTests(unittest.TestCase):
             self._query_names("memory"),
             ["resource_lifetime", "null_flow", "use_after_free",
              "double_free", "mismatched_free", "invalid_free",
-             "out_of_bounds_write", "uninitialized_use", "integer_overflow"],
+             "out_of_bounds_write", "out_of_bounds_read", "uninitialized_use",
+             "integer_overflow"],
         )
 
     def test_concurrency(self) -> None:
@@ -56,9 +57,10 @@ class ExpandCategoriesTests(unittest.TestCase):
         self.assertEqual(self._query_names("reliability"), ["error_handling"])
 
     def test_all(self) -> None:
-        # Thirteen since M11-C's `invalid_free` joined the family list; the
-        # count is the length of QUERY_NAMES, so it moves with every new query.
-        self.assertEqual(len(_expand_categories("all")), 13)
+        # Fourteen since M11-C's `invalid_free` and B3's
+        # `out_of_bounds_read` joined the family list; the count is the
+        # length of QUERY_NAMES, so it moves with every new query.
+        self.assertEqual(len(_expand_categories("all")), 14)
 
     def test_multi_select_splits_resource_lifetime(self) -> None:
         specs = _expand_categories("memory,concurrency")

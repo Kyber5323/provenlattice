@@ -47,8 +47,38 @@ provenlattice defect /path/to/repo --type all \
 | taint_path | taint | source→sink 传播 |
 | error_handling | 9.1 | 返回值未检查 |
 | mismatched_free | mismatch | 分配器与释放函数不配对（CWE-590/762/763） |
+| invalid_free | invalid_free | free 作用于非堆对象：栈/函数静态对象、全局数组（M11-C，CWE-590） |
 | out_of_bounds_write | oob_write | 写方向越界：常量下标/偏移、堆分配、`memcpy/memmove/memset` 长度（M5/M6/M8） |
 | uninitialized_use | uninit | 方法内局部对象/局部指针在定义前读取（M9，CWE-457） |
+
+### invalid_free（M11-C）
+
+复用 `sparse_cfg` 的 `local_declaration_v1` / `local_access_v1` /
+`buffer_extent_v1` 与 ALLOC/RELEASE events，只报告已发布事实可证明的非堆释放：
+
+- 正例：`free(&stack_scalar)`、`free(&function_static)`（声明
+  `kind=scalar`）；`free(global_array)`（同 span 的 argument READ 携带
+  `buffer_extent_v1.source=declared_array`，且 `object.decl` 与 release 的
+  `subject_decl` 相同）。候选带 release/declaration/extent facts、对象
+  storage/declaration/kind、三态与 anchor span。
+- 合法反例不报：`free(NULL)`、`free(malloc_ptr)`（declared pair 判定为
+  valid）、`delete new_ptr`（不在本查询的 release 词汇内）。
+- C++ 映射：`delete` 不是本查询的 free-family release；contracts 未声明
+  `malloc`→`delete` / `new`→`free` 的 pair，因此这些形状保持 fail-closed，
+  不产生 `invalid_free` 候选（pair 可声明时由 allocator pair 层负责）。
+- 去重：declared pair 不匹配的释放记 `mismatched_free_owned`，由
+  `mismatched_free` 单独报告；合法 pair 记 `valid_free`；未声明的 pair
+  （如 `new` + `free`）记 `unknown_contract`。三者都不产生 `invalid_free`
+  候选。
+- fail-closed 缺口：`free(p + 1)`（offset 未发布）记
+  `missing_free_argument_offset` + `MISSING_INPUT_FREE_ARGUMENT_OFFSET`；
+  `free(&pointer_var)` 与 `free(pointer_var)` 的 RELEASE facts 相同，只有
+  bare argument 的 READ 访问点能区分，其缺失记 `unknown_argument_shape` +
+  `MISSING_INPUT_FREE_ARGUMENT_SHAPE`；局部数组、结构体等
+  `local_declaration_v1.kind=unsupported` 的声明记 `unsupported_declaration` +
+  `MISSING_INPUT_LOCAL_DECLARATION_KIND`；参数指针/未知 storage 记
+  `unknown_source`；声明为 pointer 但无同 identity ALLOC 记
+  `unknown_pointer_source`。以上都不升级为 resolved。
 
 ### uninitialized_use（M9）
 
@@ -185,6 +215,7 @@ provenlattice defect /path/to/repo --type all \
 | FN | uninitialized_use | `x = x + 1` 的 RHS 读取被当作写入之后；`int x = x;` 自初始化不产生候选；裸条件 `if (x)` / `if (p)` 读取上游未发布，仅在 `uninitialized_bare_condition_reads` 计数暴露；赋值 RHS / 实参短路写为上游事实缺口；参数/静态对象的调用期或零初始化语义不在候选内 |
 | 边界 | error_handling | 精度受 API contract 知识限制 |
 | 边界 | taint_path | 仅 4 source/3 sink,无 sanitizer/跨函数 |
+| 边界 | invalid_free | V1 只报告可证明的非堆对象释放：栈/函数静态 scalar 声明、全局数组的 `declared_array` extent；`free(p+1)`、`free(&pointer_var)`、局部数组/聚合类型、参数指针、未声明 allocator pair 均显式 fail-closed 并进入 coverage/missing_inputs；与 `mismatched_free` 按语义去重（`mismatched_free_owned` / `valid_free` / `unknown_contract`）；`delete` 形状不在本查询内 |
 | 边界 | out_of_bounds_write | V1 仅报告可证明常量：动态下标/动态大小/未知 extent/VLA/灵活数组进入 coverage;负常量下标由 #104 事实支持并报告;非 char 元素与堆分配的单位比较记 `unit_mismatch`;堆候选按“later 同身份定义不阻断的可达路径”判定,普通重绑定记 `reassigned`,互斥 release 不排除;`max_hops/max_paths` 耗尽降级 ambiguous;无 scoped 身份的 release 在 shadow 场景下以显式 ambiguous+limitation 表达 |
 
 ## 7. 故障排查

@@ -75,6 +75,7 @@ CATEGORY_QUERIES: dict[str, tuple[tuple[str, dict[str, object]], ...]] = {
         (defect.USE_AFTER_FREE, {}),
         (defect.DOUBLE_FREE, {}),
         (defect.MISMATCHED_FREE, {}),
+        (defect.INVALID_FREE, {}),
         (defect.OUT_OF_BOUNDS_WRITE, {}),
         (defect.UNINITIALIZED_USE, {}),
     ),

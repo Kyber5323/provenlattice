@@ -7080,7 +7080,10 @@ def invalid_free(
                 # access point the bare spelling stamps inside the call. Its
                 # absence cannot distinguish `&p` from an unmodelled
                 # expression, so the shape stays an explicit missing input
-                # instead of being reported as a valid free.
+                # instead of being reported as a valid free. A member release
+                # (`free(v->buf)`) is a different object than the allocation
+                # its root names and is excluded for the same reason.
+                member = str(release.get("subject_member") or "")
                 bare_argument = any(
                     point.get("event_type") == "READ"
                     and str((_uninit_fact(
@@ -7088,7 +7091,7 @@ def invalid_free(
                     ) or {}).get("declaration") or "") in scoped
                     for arg_id, point in arguments
                 )
-                if not bare_argument:
+                if member or not bare_argument:
                     exclusions["unknown_argument_shape"] += 1
                     missing_inputs.add("MISSING_INPUT_FREE_ARGUMENT_SHAPE")
                     continue

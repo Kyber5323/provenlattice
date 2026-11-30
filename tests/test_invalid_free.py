@@ -226,6 +226,22 @@ class GoldenNegativeTests(InvalidFreeBase):
         self.assertEqual(env["candidates"], [])
         self.assertEqual(env["coverage"]["exclusions"], {"valid_free": 1})
 
+    def test_member_release_is_not_the_allocated_object(self) -> None:
+        # `free(v->buf)` names a member, not the pointer `v` the allocator
+        # pair covers; the pair verdict must not turn it into a valid free.
+        self.build(
+            "#include <stdlib.h>\n"
+            "struct S { char *buf; };\n"
+            "void f(void) {\n"
+            "  struct S *v = malloc(sizeof *v);\n"
+            "  free(v->buf); free(v);\n}\n")
+        env = self.query(defect_type=defect.INVALID_FREE)
+        self.assertEqual(env["candidates"], [])
+        self.assertEqual(env["coverage"]["exclusions"],
+                         {"unknown_argument_shape": 1, "valid_free": 1})
+        self.assertEqual(env["coverage"]["missing_inputs"],
+                         ["MISSING_INPUT_FREE_ARGUMENT_SHAPE"])
+
     def test_declared_mismatch_is_owned_by_mismatched_free(self) -> None:
         self.build(
             "#include <windows.h>\n#include <stdlib.h>\n"

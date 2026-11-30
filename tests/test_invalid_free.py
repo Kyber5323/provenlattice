@@ -195,6 +195,21 @@ class GoldenNegativeTests(InvalidFreeBase):
         self.assertEqual(env["coverage"]["missing_inputs"],
                          ["MISSING_INPUT_LOCAL_DECLARATION_KIND"])
 
+    def test_aggregate_address_of_declaration_is_unsupported(self) -> None:
+        # The #84 declaration fact covers built-in scalars and direct
+        # pointers only; a struct object is `kind=unsupported`, so V1 names
+        # the fact-layer gap instead of guessing the object kind.
+        self.build(
+            "#include <stdlib.h>\n"
+            "struct S { int a; };\n"
+            "void f(void) { struct S x; free(&x); }\n")
+        env = self.query(defect_type=defect.INVALID_FREE)
+        self.assertEqual(env["candidates"], [])
+        self.assertEqual(env["coverage"]["exclusions"],
+                         {"unsupported_declaration": 1})
+        self.assertEqual(env["coverage"]["missing_inputs"],
+                         ["MISSING_INPUT_LOCAL_DECLARATION_KIND"])
+
     def test_new_then_free_fails_closed_without_declared_pair(self) -> None:
         self.build(
             "#include <stdlib.h>\n"

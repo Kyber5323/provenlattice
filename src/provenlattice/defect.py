@@ -6971,7 +6971,7 @@ def invalid_free(
             population["releases"] += 1
             subject_name = str(release.get("subject") or "")
             decl = str(release.get("subject_decl") or "")
-            exact = str(release.get("subject_exact", "true")).lower() != "false"
+            exact = str(release.get("subject_exact") or "").lower() == "true"
             span_start = int(release.get("start_byte") or 0)
             span_end = int(release.get("end_byte") or 0)
             arguments = [
